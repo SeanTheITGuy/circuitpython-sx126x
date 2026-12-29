@@ -40,6 +40,11 @@ class SX126x:
         self.bandwidth = 125
         self.coding_rate = 5
         self.ldro = False
+        self._listening = False
+        self.last_rssi = 0.0
+        self.last_snr = 0.0
+        self.crc_error_count = 0
+        self.header_error_count = 0
 
         self.cs = digitalio.DigitalInOut(cs)
         self.cs.switch_to_output(value=True)
@@ -62,6 +67,7 @@ class SX126x:
             time.sleep(0.001)
 
     def reset(self):
+        self._listening = False
         self.cs.value = True
         self.reset_pin.value = False
         time.sleep(0.010)
@@ -115,6 +121,7 @@ class SX126x:
 
     def standby(self, mode=STDBY_RC):
         self.write_command(self.SET_STANDBY, bytes([mode]))
+        self._listening = False
 
     def get_device_errors(self):
         data = self.read_command(self.GET_DEVICE_ERRORS, 2)
@@ -474,21 +481,104 @@ class SX126x:
             if not irq & self.IRQ_RX_DONE:
                 return None
 
-            length, offset = self.read_command(0x13, 2)
-            payload = self.read_buffer(offset, length)
-
-            status = self.read_command(0x14, 3)
-
-            rssi = -status[0] / 2
-
-            snr_raw = status[1]
-            if snr_raw >= 128:
-                snr_raw -= 256
-
-            snr = snr_raw / 4
-
-            return payload, rssi, snr
+            return self._read_packet()
 
         finally:
             self.standby()
             self.clear_irq()
+
+
+    def idle(self):
+        """Enter standby mode."""
+        self.standby()
+
+    @property
+    def listening(self):
+        """Whether continuous reception is active."""
+        return self._listening
+
+    def listen(self):
+        """Enter continuous LoRa reception.
+
+        Calling this while already listening preserves
+        any pending received packet.
+        """
+        if self._listening:
+            return
+
+        self.standby()
+        self.set_packet_params(255)
+        self.clear_irq()
+
+        # 0xFFFFFF selects continuous hardware RX.
+        self.write_command(0x82, b"\xFF\xFF\xFF")
+        self._listening = True
+
+    def rx_done(self):
+        """Return whether a receive-complete IRQ is pending."""
+        return bool(self.get_irq() & self.IRQ_RX_DONE)
+
+    def tx_done(self):
+        """Return whether a transmit-complete IRQ is pending."""
+        return bool(self.get_irq() & self.IRQ_TX_DONE)
+
+    def crc_error(self):
+        """Return whether a CRC error IRQ is pending."""
+        return bool(self.get_irq() & self.IRQ_CRC_ERROR)
+
+    def _read_packet(self):
+        """Retrieve the received payload and signal metrics."""
+        length, offset = self.read_command(0x13, 2)
+        payload = self.read_buffer(offset, length)
+
+        status = self.read_command(0x14, 3)
+
+        rssi = -status[0] / 2
+
+        snr_raw = status[1]
+        if snr_raw >= 128:
+            snr_raw -= 256
+
+        snr = snr_raw / 4
+
+        self.last_rssi = rssi
+        self.last_snr = snr
+
+        return payload, rssi, snr
+
+    def poll_receive(self):
+        """Retrieve a pending raw packet without waiting.
+
+        Returns (payload, rssi, snr) or None.
+        Continuous reception remains enabled.
+        """
+        if not self._listening:
+            raise RuntimeError("Radio is not listening")
+
+        # Avoid an SPI transaction when no IRQ is pending.
+        if not self.dio1.value:
+            return None
+
+        irq = self.get_irq()
+
+        if irq & self.IRQ_CRC_ERROR:
+            self.crc_error_count += 1
+
+        if irq & self.IRQ_HEADER_ERROR:
+            self.header_error_count += 1
+
+        if irq & (
+            self.IRQ_CRC_ERROR | self.IRQ_HEADER_ERROR
+        ):
+            self.clear_irq(irq & self.IRQ_ALL)
+            return None
+
+        if irq & self.IRQ_RX_DONE:
+            packet = self._read_packet()
+            self.clear_irq(irq & self.IRQ_ALL)
+            return packet
+
+        if irq:
+            self.clear_irq(irq & self.IRQ_ALL)
+
+        return None
