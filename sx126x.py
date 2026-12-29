@@ -37,6 +37,7 @@ class SX126x:
 
         self.preamble_length = 8
         self.crc = True
+        self.invert_iq = False
         self.spreading_factor = 7
         self.bandwidth = 125
         self.coding_rate = 5
@@ -339,6 +340,19 @@ class SX126x:
             0x0736,  # IQ polarity
         )
 
+    def stop_rtc(self):
+        """Stop the radio RTC and clear its timeout event.
+
+        Semtech silicon workaround for reception sequences
+        with an active hardware timeout.
+        """
+        self.write_register(0x0902, b"\x00")
+        self.update_register(0x0944, 0x02, 0x02)
+
+    def configure_tx_clamp(self):
+        """Apply the SX1262 PA clamp erratum for antenna mismatch."""
+        return self.update_register(0x08D8, 0x1E, 0x1E)
+
     def update_register(self, address, mask, value):
         """Update selected bits of an 8-bit register."""
         if not 0 <= mask <= 0xFF:
@@ -411,6 +425,7 @@ class SX126x:
         crc=True,
         sync_word=0x1424,
         ldro=None,
+        invert_iq=False,
     ):
         minimum_preamble = 10 if spreading_factor <= 6 else 8
 
@@ -422,12 +437,16 @@ class SX126x:
 
         self.preamble_length = preamble_length
         self.crc = bool(crc)
+        self.invert_iq = bool(invert_iq)
 
         self.reset()
         self.standby()
 
         # Preserve registers used by Semtech silicon workarounds.
         self.init_retention_list()
+
+        # Semtech SX1262 errata: optimize PA clamping threshold.
+        self.configure_tx_clamp()
 
         self.set_tcxo(tcxo_voltage, delay_ms=10)
         self.clear_device_errors()
@@ -489,16 +508,23 @@ class SX126x:
         if not 0 <= payload_length <= 255:
             raise ValueError("Invalid payload length")
 
-        # Configurable preamble and CRC,
-        # explicit header, standard IQ.
+        # Configurable preamble, CRC and IQ polarity.
+        # Explicit packet header.
         self.write_command(0x8C, bytes([
             (self.preamble_length >> 8) & 0xFF,
             self.preamble_length & 0xFF,
             0x00,
             payload_length,
             int(self.crc),
-            0x00,
+            int(self.invert_iq),
         ]))
+
+        # Semtech SX1261/2 errata: IQ polarity configuration.
+        self.update_register(
+            0x0736,
+            0x04,
+            0x00 if self.invert_iq else 0x04,
+        )
 
     def set_irq_mask(self, mask):
         encoded = mask.to_bytes(2, "big")
@@ -611,7 +637,12 @@ class SX126x:
 
         finally:
             self.standby()
-            self.clear_irq()
+
+            try:
+                # Semtech errata: clean up the timed RX RTC.
+                self.stop_rtc()
+            finally:
+                self.clear_irq()
 
 
     def idle(self):
@@ -822,6 +853,7 @@ class SX1262:
         tcxo_voltage=1.6,
         dio2_rf_switch=True,
         tx_power=0,
+        invert_iq=False,
     ):
         if not -9 <= int(tx_power) <= 14:
             raise ValueError("tx_power must be between -9 and 14")
@@ -848,6 +880,7 @@ class SX1262:
                 dio2_rf_switch=dio2_rf_switch,
                 preamble_length=preamble_length,
                 crc=crc,
+                invert_iq=invert_iq,
             )
         except Exception:
             self._radio.deinit()
@@ -1049,6 +1082,23 @@ class SX1262:
 
         try:
             self._radio.preamble_length = value
+            self._radio.set_packet_params(255)
+        finally:
+            if was_listening:
+                self.listen()
+
+    @property
+    def invert_iq(self):
+        """Whether LoRa IQ polarity is inverted."""
+        return self._radio.invert_iq
+
+    @invert_iq.setter
+    def invert_iq(self, value):
+        was_listening = self.listening
+        self.idle()
+
+        try:
+            self._radio.invert_iq = bool(value)
             self._radio.set_packet_params(255)
         finally:
             if was_listening:
