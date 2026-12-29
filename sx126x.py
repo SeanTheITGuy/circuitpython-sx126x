@@ -46,17 +46,28 @@ class SX126x:
         self.crc_error_count = 0
         self.header_error_count = 0
 
-        self.cs = digitalio.DigitalInOut(cs)
+        self._owned_pins = []
+
+        self.cs = self._make_pin(cs)
         self.cs.switch_to_output(value=True)
 
-        self.reset_pin = digitalio.DigitalInOut(reset)
+        self.reset_pin = self._make_pin(reset)
         self.reset_pin.switch_to_output(value=True)
 
-        self.busy = digitalio.DigitalInOut(busy)
+        self.busy = self._make_pin(busy)
         self.busy.switch_to_input()
 
-        self.dio1 = digitalio.DigitalInOut(dio1)
+        self.dio1 = self._make_pin(dio1)
         self.dio1.switch_to_input()
+
+    def _make_pin(self, pin):
+        """Accept a board pin or an existing DigitalInOut."""
+        if isinstance(pin, digitalio.DigitalInOut):
+            return pin
+
+        gpio = digitalio.DigitalInOut(pin)
+        self._owned_pins.append(gpio)
+        return gpio
 
     def wait_busy(self):
         deadline = time.monotonic() + self.timeout
@@ -163,10 +174,10 @@ class SX126x:
         self.transfer(header + bytes(data))
 
     def deinit(self):
-        self.cs.deinit()
-        self.reset_pin.deinit()
-        self.busy.deinit()
-        self.dio1.deinit()
+        for pin in self._owned_pins:
+            pin.deinit()
+
+        self._owned_pins.clear()
 
     def set_tcxo(self, voltage, delay_ms=5):
         """Configure DIO3-controlled TCXO supply."""
@@ -585,3 +596,294 @@ class SX126x:
             self.clear_irq(irq & self.IRQ_ALL)
 
         return None
+
+
+class SX1262:
+    """CircuitPython SX1262 radio with an RFM9x-style interface.
+
+    The underlying SX126x instance handles hardware operations.
+    """
+
+    bw_bins = (
+        7800,
+        10400,
+        15600,
+        20800,
+        31250,
+        41700,
+        62500,
+        125000,
+        250000,
+        500000,
+    )
+
+    def __init__(
+        self,
+        spi,
+        cs,
+        reset,
+        frequency,
+        *,
+        busy,
+        dio1,
+        preamble_length=8,
+        baudrate=2_000_000,
+        crc=True,
+        tcxo_voltage=1.6,
+        dio2_rf_switch=True,
+        tx_power=0,
+    ):
+        if not -9 <= int(tx_power) <= 14:
+            raise ValueError("tx_power must be between -9 and 14")
+
+        self._radio = SX126x(
+            spi=spi,
+            cs=cs,
+            reset=reset,
+            busy=busy,
+            dio1=dio1,
+            baudrate=baudrate,
+        )
+
+        self._frequency_mhz = float(frequency)
+        self._tx_power = int(tx_power)
+        self._tcxo_voltage = tcxo_voltage
+        self._dio2_rf_switch = dio2_rf_switch
+
+        try:
+            self._radio.configure_lora(
+                frequency=self._frequency_mhz,
+                power=self._tx_power,
+                tcxo_voltage=tcxo_voltage,
+                dio2_rf_switch=dio2_rf_switch,
+                preamble_length=preamble_length,
+                crc=crc,
+            )
+        except Exception:
+            self._radio.deinit()
+            raise
+
+        # RFM9x-compatible application defaults.
+        self.receive_timeout = 0.5
+        self.xmit_timeout = 2.0
+        self.ack_wait = 0.5
+        self.ack_retries = 5
+        self.ack_delay = None
+
+        self.node = 0xFF
+        self.destination = 0xFF
+        self.identifier = 0
+        self.flags = 0
+
+        self.sequence_number = 0
+        self.seen_ids = bytearray(256)
+
+    @property
+    def raw_radio(self):
+        """Access the underlying native SX126x driver."""
+        return self._radio
+
+    def deinit(self):
+        try:
+            self._radio.idle()
+        finally:
+            self._radio.deinit()
+
+    def idle(self):
+        self._radio.idle()
+
+    def listen(self):
+        self._radio.listen()
+
+    def rx_done(self):
+        return self._radio.rx_done()
+
+    def tx_done(self):
+        return self._radio.tx_done()
+
+    def crc_error(self):
+        return self._radio.crc_error()
+
+    @property
+    def listening(self):
+        return self._radio.listening
+
+    @property
+    def last_rssi(self):
+        return self._radio.last_rssi
+
+    @property
+    def last_snr(self):
+        return self._radio.last_snr
+
+    @property
+    def crc_error_count(self):
+        return self._radio.crc_error_count
+
+    @property
+    def rssi(self):
+        status = self._radio.read_command(0x14, 3)
+        return -status[0] / 2
+
+    @property
+    def snr(self):
+        status = self._radio.read_command(0x14, 3)
+        value = status[1]
+
+        if value >= 128:
+            value -= 256
+
+        return value / 4
+
+    @property
+    def frequency_mhz(self):
+        return self._frequency_mhz
+
+    @frequency_mhz.setter
+    def frequency_mhz(self, value):
+        value = float(value)
+        was_listening = self.listening
+
+        self.idle()
+
+        try:
+            self._radio.calibrate_image(value)
+            self._radio.set_frequency(value)
+            self._frequency_mhz = value
+        finally:
+            if was_listening:
+                self.listen()
+
+    @property
+    def tx_power(self):
+        return self._tx_power
+
+    @tx_power.setter
+    def tx_power(self, value):
+        value = int(value)
+
+        # Restricted to the currently configured PA range.
+        if not -9 <= value <= 14:
+            raise ValueError("tx_power must be between -9 and 14")
+
+        was_listening = self.listening
+        self.idle()
+
+        try:
+            self._radio.write_command(
+                0x8E, bytes([value & 0xFF, 0x04])
+            )
+            self._tx_power = value
+        finally:
+            if was_listening:
+                self.listen()
+
+    def _set_modulation(self, sf=None, bw=None, cr=None):
+        radio = self._radio
+
+        if sf is None:
+            sf = radio.spreading_factor
+
+        if bw is None:
+            bw = radio.bandwidth
+
+        if cr is None:
+            cr = radio.coding_rate
+
+        if sf <= 6 and radio.preamble_length < 10:
+            raise ValueError(
+                "SF5 and SF6 require a preamble of at least 10 symbols"
+            )
+
+        was_listening = self.listening
+        self.idle()
+
+        try:
+            radio.set_modulation_params(
+                spreading_factor=sf,
+                bandwidth=bw,
+                coding_rate=cr,
+            )
+        finally:
+            if was_listening:
+                self.listen()
+
+    @property
+    def spreading_factor(self):
+        return self._radio.spreading_factor
+
+    @spreading_factor.setter
+    def spreading_factor(self, value):
+        value = min(max(int(value), 5), 12)
+        self._set_modulation(sf=value)
+
+    @property
+    def signal_bandwidth(self):
+        return int(round(self._radio.bandwidth * 1000))
+
+    @signal_bandwidth.setter
+    def signal_bandwidth(self, value):
+        selected = self.bw_bins[-1]
+
+        for cutoff in self.bw_bins:
+            if value <= cutoff:
+                selected = cutoff
+                break
+
+        self._set_modulation(bw=selected / 1000)
+
+    @property
+    def coding_rate(self):
+        return self._radio.coding_rate
+
+    @coding_rate.setter
+    def coding_rate(self, value):
+        value = min(max(int(value), 5), 8)
+        self._set_modulation(cr=value)
+
+    @property
+    def preamble_length(self):
+        return self._radio.preamble_length
+
+    @preamble_length.setter
+    def preamble_length(self, value):
+        value = int(value)
+        minimum = 10 if self.spreading_factor <= 6 else 8
+
+        if not minimum <= value <= 65535:
+            raise ValueError("Invalid preamble length")
+
+        was_listening = self.listening
+        self.idle()
+
+        try:
+            self._radio.preamble_length = value
+            self._radio.set_packet_params(255)
+        finally:
+            if was_listening:
+                self.listen()
+
+    @property
+    def enable_crc(self):
+        return self._radio.crc
+
+    @enable_crc.setter
+    def enable_crc(self, value):
+        was_listening = self.listening
+        self.idle()
+
+        try:
+            self._radio.crc = bool(value)
+            self._radio.set_packet_params(255)
+        finally:
+            if was_listening:
+                self.listen()
+
+    @property
+    def ldro(self):
+        """Current low data rate optimization state."""
+        return self._radio.ldro
+
+    @property
+    def symbol_duration_ms(self):
+        return self._radio.symbol_duration_ms
