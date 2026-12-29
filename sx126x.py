@@ -887,3 +887,104 @@ class SX1262:
     @property
     def symbol_duration_ms(self):
         return self._radio.symbol_duration_ms
+
+    MAX_PACKET_LENGTH = 255
+    HEADER_LENGTH = 4
+    MAX_PAYLOAD_LENGTH = 251
+    BROADCAST_ADDRESS = 0xFF
+
+    def send(
+        self,
+        data,
+        *,
+        keep_listening=False,
+        destination=None,
+        node=None,
+        identifier=None,
+        flags=None,
+    ):
+        """Transmit a RadioHead-compatible packet.
+
+        Returns True on success or False on TX timeout.
+        """
+        data = bytes(data)
+
+        if not 0 < len(data) <= self.MAX_PAYLOAD_LENGTH:
+            raise ValueError(
+                "Payload must contain 1-251 bytes"
+            )
+
+        header = bytes([
+            self.destination if destination is None else destination,
+            self.node if node is None else node,
+            self.identifier if identifier is None else identifier,
+            self.flags if flags is None else flags,
+        ])
+
+        try:
+            self._radio.send(
+                header + data,
+                timeout=self.xmit_timeout,
+                keep_listening=keep_listening,
+            )
+        except RuntimeError as exc:
+            if str(exc).startswith("TX failed, IRQ="):
+                return False
+            raise
+
+        return True
+
+    def receive(
+        self,
+        *,
+        keep_listening=True,
+        with_header=False,
+        with_ack=False,
+        timeout=None,
+    ):
+        """Receive a RadioHead-compatible packet.
+
+        Returns a bytearray or None.
+        """
+        if with_ack:
+            raise NotImplementedError(
+                "Reliable datagrams are not implemented yet"
+            )
+
+        if timeout is None:
+            timeout = self.receive_timeout
+
+        if timeout < 0:
+            raise ValueError("Timeout cannot be negative")
+
+        self.listen()
+        deadline = time.monotonic() + timeout
+
+        try:
+            while True:
+                result = self._radio.poll_receive()
+
+                if result is not None:
+                    payload, rssi, snr = result
+
+                    if len(payload) >= 5:
+                        addressed_to_us = (
+                            self.node == self.BROADCAST_ADDRESS
+                            or payload[0] == self.BROADCAST_ADDRESS
+                            or payload[0] == self.node
+                        )
+
+                        if addressed_to_us:
+                            if with_header:
+                                return bytearray(payload)
+
+                            return bytearray(payload[4:])
+
+                if time.monotonic() >= deadline:
+                    return None
+
+                time.sleep(0.005)
+
+        finally:
+            if not keep_listening:
+                self.idle()
