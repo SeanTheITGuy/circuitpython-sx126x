@@ -199,8 +199,9 @@ class SX126x:
 
         self._owned_pins.clear()
 
-    def set_tcxo(self, voltage, delay_ms=5):
-        """Configure DIO3-controlled TCXO supply."""
+    @staticmethod
+    def _tcxo_parameters(voltage, delay_ms):
+        """Validate TCXO settings and encode command parameters."""
         voltages = {
             1.6: 0x00,
             1.7: 0x01,
@@ -212,14 +213,25 @@ class SX126x:
             3.3: 0x07,
         }
 
+        if voltage not in voltages:
+            raise ValueError("Unsupported TCXO voltage")
+
+        if not 0 <= delay_ms <= 0xFFFFFF / 64:
+            raise ValueError("TCXO startup delay out of range")
+
         ticks = int(delay_ms * 64)
 
-        self.write_command(0x97, bytes([
+        return bytes([
             voltages[voltage],
             (ticks >> 16) & 0xFF,
             (ticks >> 8) & 0xFF,
             ticks & 0xFF,
-        ]))
+        ])
+
+    def set_tcxo(self, voltage, delay_ms=5):
+        """Configure DIO3-controlled TCXO supply."""
+        params = self._tcxo_parameters(voltage, delay_ms)
+        self.write_command(0x97, params)
         self._tcxo_enabled = True
 
 
@@ -416,7 +428,7 @@ class SX126x:
         self,
         frequency=915,
         power=0,
-        tcxo_voltage=1.6,
+        tcxo_voltage=1.8,
         dio2_rf_switch=True,
         spreading_factor=7,
         bandwidth=125,
@@ -426,7 +438,11 @@ class SX126x:
         sync_word=0x1424,
         ldro=None,
         invert_iq=False,
+        tcxo_delay_ms=5,
     ):
+        if tcxo_voltage is not None:
+            self._tcxo_parameters(tcxo_voltage, tcxo_delay_ms)
+
         minimum_preamble = 10 if spreading_factor <= 6 else 8
 
         if not minimum_preamble <= preamble_length <= 65535:
@@ -448,7 +464,9 @@ class SX126x:
         # Semtech SX1262 errata: optimize PA clamping threshold.
         self.configure_tx_clamp()
 
-        self.set_tcxo(tcxo_voltage, delay_ms=10)
+        if tcxo_voltage is not None:
+            self.set_tcxo(tcxo_voltage, delay_ms=tcxo_delay_ms)
+
         self.clear_device_errors()
 
         self.standby(self.STDBY_XOSC)
@@ -850,10 +868,11 @@ class SX1262:
         preamble_length=8,
         baudrate=2_000_000,
         crc=True,
-        tcxo_voltage=1.6,
+        tcxo_voltage=1.8,
         dio2_rf_switch=True,
         tx_power=0,
         invert_iq=False,
+        tcxo_delay_ms=5,
     ):
         if not -9 <= int(tx_power) <= 14:
             raise ValueError("tx_power must be between -9 and 14")
@@ -870,6 +889,7 @@ class SX1262:
         self._frequency_mhz = float(frequency)
         self._tx_power = int(tx_power)
         self._tcxo_voltage = tcxo_voltage
+        self._tcxo_delay_ms = tcxo_delay_ms
         self._dio2_rf_switch = dio2_rf_switch
 
         try:
@@ -877,6 +897,7 @@ class SX1262:
                 frequency=self._frequency_mhz,
                 power=self._tx_power,
                 tcxo_voltage=tcxo_voltage,
+                tcxo_delay_ms=tcxo_delay_ms,
                 dio2_rf_switch=dio2_rf_switch,
                 preamble_length=preamble_length,
                 crc=crc,
