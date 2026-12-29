@@ -424,6 +424,36 @@ class SX126x:
     def symbol_duration_ms(self):
         return (2 ** self.spreading_factor) / self.bandwidth
 
+    RAMP_TIMES = {
+        10: 0x00,
+        20: 0x01,
+        40: 0x02,
+        80: 0x03,
+        200: 0x04,
+        800: 0x05,
+        1700: 0x06,
+        3400: 0x07,
+    }
+
+    @classmethod
+    def _tx_parameters(cls, power, ramp_time_us):
+        """Validate and encode SetTxParams arguments."""
+        if not -9 <= power <= 14 or int(power) != power:
+            raise ValueError("tx_power must be an integer from -9 to 14")
+
+        if ramp_time_us not in cls.RAMP_TIMES:
+            raise ValueError("Unsupported PA ramp time")
+
+        return bytes([
+            int(power) & 0xFF,
+            cls.RAMP_TIMES[ramp_time_us],
+        ])
+
+    def set_tx_params(self, power, ramp_time_us=200):
+        """Configure transmit power and PA ramp time."""
+        params = self._tx_parameters(power, ramp_time_us)
+        self.write_command(0x8E, params)
+
     def configure_lora(
         self,
         frequency=915,
@@ -439,7 +469,10 @@ class SX126x:
         ldro=None,
         invert_iq=False,
         tcxo_delay_ms=5,
+        ramp_time_us=200,
     ):
+        self._tx_parameters(power, ramp_time_us)
+
         if tcxo_voltage is not None:
             self._tcxo_parameters(tcxo_voltage, tcxo_delay_ms)
 
@@ -484,10 +517,8 @@ class SX126x:
             0x95, b"\x02\x02\x00\x01"
         )
 
-        # Requested output power, 200 us ramp.
-        self.write_command(
-            0x8E, bytes([power & 0xFF, 0x04])
-        )
+        # Requested output power and PA ramp time.
+        self.set_tx_params(power, ramp_time_us)
 
         self.set_modulation_params(
             spreading_factor=spreading_factor,
@@ -873,6 +904,7 @@ class SX1262:
         tx_power=0,
         invert_iq=False,
         tcxo_delay_ms=5,
+        ramp_time_us=200,
     ):
         if not -9 <= int(tx_power) <= 14:
             raise ValueError("tx_power must be between -9 and 14")
@@ -890,6 +922,7 @@ class SX1262:
         self._tx_power = int(tx_power)
         self._tcxo_voltage = tcxo_voltage
         self._tcxo_delay_ms = tcxo_delay_ms
+        self._ramp_time_us = ramp_time_us
         self._dio2_rf_switch = dio2_rf_switch
 
         try:
@@ -898,6 +931,7 @@ class SX1262:
                 power=self._tx_power,
                 tcxo_voltage=tcxo_voltage,
                 tcxo_delay_ms=tcxo_delay_ms,
+                ramp_time_us=ramp_time_us,
                 dio2_rf_switch=dio2_rf_switch,
                 preamble_length=preamble_length,
                 crc=crc,
@@ -1005,20 +1039,27 @@ class SX1262:
 
     @tx_power.setter
     def tx_power(self, value):
-        value = int(value)
+        self._set_tx_configuration(value, self._ramp_time_us)
 
-        # Restricted to the currently configured PA range.
-        if not -9 <= value <= 14:
-            raise ValueError("tx_power must be between -9 and 14")
+    @property
+    def ramp_time_us(self):
+        """PA ramp time in microseconds."""
+        return self._ramp_time_us
+
+    @ramp_time_us.setter
+    def ramp_time_us(self, value):
+        self._set_tx_configuration(self._tx_power, value)
+
+    def _set_tx_configuration(self, power, ramp_time_us):
+        self._radio._tx_parameters(power, ramp_time_us)
 
         was_listening = self.listening
         self.idle()
 
         try:
-            self._radio.write_command(
-                0x8E, bytes([value & 0xFF, 0x04])
-            )
-            self._tx_power = value
+            self._radio.set_tx_params(power, ramp_time_us)
+            self._tx_power = int(power)
+            self._ramp_time_us = ramp_time_us
         finally:
             if was_listening:
                 self.listen()
