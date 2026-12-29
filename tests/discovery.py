@@ -4,6 +4,7 @@
 import serial
 import time
 import sys
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -14,7 +15,7 @@ PORTS = sys.argv[1:] or [
 ]
 
 driver = (ROOT / "sx126x.py").read_text()
-probe = (ROOT / "tests/radio_probe.py").read_text()
+probe = (ROOT / "tests" / os.getenv("PROBE", "radio_probe.py")).read_text()
 
 # Sanity check before touching the boards.
 if "class SX126x:" not in driver:
@@ -66,7 +67,7 @@ def execute(port):
 
             ack = read_until(ser, b"OK", timeout=5)
 
-            stdout = read_until(ser, b"\x04", timeout=15)
+            stdout = read_until(ser, b"\x04", timeout=180)
             stderr = read_until(ser, b"\x04", timeout=5)
 
             print(stdout[:-1].decode(errors="replace"))

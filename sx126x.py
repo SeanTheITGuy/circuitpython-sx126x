@@ -206,3 +206,210 @@ class SX126x:
         self.write_command(
             0x86, word.to_bytes(4, "big")
         )
+
+    IRQ_TX_DONE = 0x0001
+    IRQ_RX_DONE = 0x0002
+    IRQ_HEADER_ERROR = 0x0020
+    IRQ_CRC_ERROR = 0x0040
+    IRQ_TIMEOUT = 0x0200
+    IRQ_ALL = 0x03FF
+
+    def configure_lora(
+        self,
+        frequency=915,
+        power=0,
+        tcxo_voltage=1.6,
+        dio2_rf_switch=True,
+    ):
+        self.reset()
+        self.standby()
+
+        self.set_tcxo(tcxo_voltage, delay_ms=10)
+        self.clear_device_errors()
+
+        self.standby(self.STDBY_XOSC)
+        self.standby()
+
+        self.calibrate()
+        self.set_packet_type(self.PACKET_TYPE_LORA)
+        self.calibrate_image(frequency)
+        self.set_frequency(frequency)
+
+        self.set_rf_switch(dio2_rf_switch)
+
+        # SX1262 PA configuration for +14 dBm range.
+        self.write_command(
+            0x95, b"\x02\x02\x00\x01"
+        )
+
+        # Requested output power, 200 us ramp.
+        self.write_command(
+            0x8E, bytes([power & 0xFF, 0x04])
+        )
+
+        # SF7, BW125, CR4/5, LDRO disabled.
+        self.write_command(
+            0x8B, b"\x07\x04\x01\x00"
+        )
+
+        # Private LoRa sync word.
+        self.write_register(0x0740, b"\x14\x24")
+
+        # TX and RX buffer base addresses.
+        self.write_command(0x8F, b"\x00\x00")
+
+        self.set_packet_params(255)
+
+        self.set_irq_mask(
+            self.IRQ_TX_DONE
+            | self.IRQ_RX_DONE
+            | self.IRQ_HEADER_ERROR
+            | self.IRQ_CRC_ERROR
+            | self.IRQ_TIMEOUT
+        )
+
+        self.clear_irq()
+
+        errors = self.get_device_errors()
+
+        if errors:
+            raise RuntimeError(
+                "Radio configuration errors: 0x%04X" % errors
+            )
+
+    def set_packet_params(self, payload_length):
+        if not 0 <= payload_length <= 255:
+            raise ValueError("Invalid payload length")
+
+        # 8-symbol preamble, explicit header,
+        # CRC enabled, standard IQ.
+        self.write_command(0x8C, bytes([
+            0x00, 0x08,
+            0x00,
+            payload_length,
+            0x01,
+            0x00,
+        ]))
+
+    def set_irq_mask(self, mask):
+        encoded = mask.to_bytes(2, "big")
+
+        self.write_command(
+            0x08,
+            encoded + encoded + b"\x00\x00\x00\x00",
+        )
+
+    def get_irq(self):
+        return int.from_bytes(
+            self.read_command(0x12, 2), "big"
+        )
+
+    def clear_irq(self, mask=IRQ_ALL):
+        self.write_command(
+            0x02, mask.to_bytes(2, "big")
+        )
+
+    def write_buffer(self, data, offset=0):
+        self.transfer(
+            bytes([0x0E, offset]) + bytes(data)
+        )
+
+    def read_buffer(self, offset, length):
+        response = self.transfer(
+            bytes([0x1E, offset, 0x00]) + bytes(length)
+        )
+
+        return bytes(response[3:])
+
+    def wait_irq(self, mask, timeout):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            irq = self.get_irq()
+
+            if irq & mask:
+                return irq
+
+            time.sleep(0.005)
+
+        return 0
+
+    def send(self, payload, timeout=3):
+        payload = bytes(payload)
+
+        self.standby()
+        self.set_packet_params(len(payload))
+        self.write_buffer(payload)
+        self.clear_irq()
+
+        ticks = min(int(timeout * 64000), 0xFFFFFE)
+
+        self.write_command(
+            0x83, ticks.to_bytes(3, "big")
+        )
+
+        try:
+            irq = self.wait_irq(
+                self.IRQ_TX_DONE | self.IRQ_TIMEOUT,
+                timeout + 0.5,
+            )
+
+            if not irq & self.IRQ_TX_DONE:
+                raise RuntimeError(
+                    "TX failed, IRQ=0x%04X" % irq
+                )
+
+            return irq
+
+        finally:
+            self.standby()
+            self.clear_irq()
+
+    def receive(self, timeout=10):
+        self.standby()
+        self.set_packet_params(255)
+        self.clear_irq()
+
+        ticks = min(int(timeout * 64000), 0xFFFFFE)
+
+        self.write_command(
+            0x82, ticks.to_bytes(3, "big")
+        )
+
+        try:
+            irq = self.wait_irq(
+                self.IRQ_RX_DONE
+                | self.IRQ_HEADER_ERROR
+                | self.IRQ_CRC_ERROR
+                | self.IRQ_TIMEOUT,
+                timeout + 0.5,
+            )
+
+            if irq & (
+                self.IRQ_HEADER_ERROR | self.IRQ_CRC_ERROR
+            ):
+                raise RuntimeError(
+                    "RX error, IRQ=0x%04X" % irq
+                )
+
+            if not irq & self.IRQ_RX_DONE:
+                return None
+
+            length, offset = self.read_command(0x13, 2)
+            payload = self.read_buffer(offset, length)
+
+            status = self.read_command(0x14, 3)
+
+            rssi = -status[0] / 2
+
+            snr_raw = status[1]
+            if snr_raw >= 128:
+                snr_raw -= 256
+
+            snr = snr_raw / 4
+
+            return payload, rssi, snr
+
+        finally:
+            self.standby()
+            self.clear_irq()
