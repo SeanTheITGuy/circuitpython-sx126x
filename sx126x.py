@@ -420,7 +420,7 @@ class SX126x:
 
         return 0
 
-    def send(self, payload, timeout=3):
+    def send(self, payload, timeout=3, *, keep_listening=False):
         payload = bytes(payload)
 
         self.standby()
@@ -450,6 +450,9 @@ class SX126x:
         finally:
             self.standby()
             self.clear_irq()
+
+            if keep_listening:
+                self.listen()
 
     def receive(self, timeout=10):
         self.standby()
