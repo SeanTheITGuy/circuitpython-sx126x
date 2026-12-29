@@ -1,6 +1,7 @@
 """Native CircuitPython SX126x radio driver."""
 
 import time
+import random
 import digitalio
 
 
@@ -677,6 +678,7 @@ class SX1262:
 
         self.sequence_number = 0
         self.seen_ids = bytearray(256)
+        self._seen_valid = bytearray(256)
 
     @property
     def raw_radio(self):
@@ -892,6 +894,8 @@ class SX1262:
     HEADER_LENGTH = 4
     MAX_PAYLOAD_LENGTH = 251
     BROADCAST_ADDRESS = 0xFF
+    FLAGS_ACK = 0x80
+    FLAGS_RETRY = 0x40
 
     def send(
         self,
@@ -946,11 +950,6 @@ class SX1262:
 
         Returns a bytearray or None.
         """
-        if with_ack:
-            raise NotImplementedError(
-                "Reliable datagrams are not implemented yet"
-            )
-
         if timeout is None:
             timeout = self.receive_timeout
 
@@ -975,10 +974,16 @@ class SX1262:
                         )
 
                         if addressed_to_us:
-                            if with_header:
-                                return bytearray(payload)
+                            accepted = True
 
-                            return bytearray(payload[4:])
+                            if with_ack:
+                                accepted = self._acknowledge(payload)
+
+                            if accepted:
+                                if with_header:
+                                    return bytearray(payload)
+
+                                return bytearray(payload[4:])
 
                 if time.monotonic() >= deadline:
                     return None
@@ -988,3 +993,108 @@ class SX1262:
         finally:
             if not keep_listening:
                 self.idle()
+
+
+    def _acknowledge(self, packet):
+        """Acknowledge a datagram and detect duplicate retries."""
+        destination, source, identifier, flags = packet[:4]
+
+        # Never acknowledge ACKs or broadcasts.
+        if flags & self.FLAGS_ACK:
+            return True
+
+        if destination == self.BROADCAST_ADDRESS:
+            return True
+
+        if self.ack_delay is not None:
+            time.sleep(self.ack_delay)
+
+        self.send(
+            b"!",
+            destination=source,
+            node=destination,
+            identifier=identifier,
+            flags=flags | self.FLAGS_ACK,
+            keep_listening=True,
+        )
+
+        duplicate = (
+            bool(flags & self.FLAGS_RETRY)
+            and self._seen_valid[source]
+            and self.seen_ids[source] == identifier
+        )
+
+        self.seen_ids[source] = identifier
+        self._seen_valid[source] = 1
+
+        return not duplicate
+
+    def send_with_ack(self, data):
+        """Send a reliable RadioHead datagram.
+
+        Returns True when acknowledged, or False when
+        all transmission attempts have been exhausted.
+        """
+        self.sequence_number = (
+            self.sequence_number + 1
+        ) & 0xFF
+
+        self.identifier = self.sequence_number
+
+        attempts = max(1, int(self.ack_retries))
+        original_flags = self.flags & 0x0F
+
+        destination = self.destination
+        source = self.node
+
+        try:
+            for attempt in range(attempts):
+                flags = original_flags
+
+                if attempt:
+                    flags |= self.FLAGS_RETRY
+
+                sent = self.send(
+                    data,
+                    destination=destination,
+                    node=source,
+                    identifier=self.identifier,
+                    flags=flags,
+                    keep_listening=True,
+                )
+
+                if sent:
+                    if destination == self.BROADCAST_ADDRESS:
+                        return True
+
+                    deadline = time.monotonic() + self.ack_wait
+
+                    while time.monotonic() < deadline:
+                        remaining = deadline - time.monotonic()
+
+                        packet = self.receive(
+                            timeout=max(0, remaining),
+                            with_header=True,
+                        )
+
+                        if packet is None:
+                            break
+
+                        if (
+                            packet[3] & self.FLAGS_ACK
+                            and packet[0] == source
+                            and packet[1] == destination
+                            and packet[2] == self.identifier
+                        ):
+                            return True
+
+                if attempt + 1 < attempts:
+                    time.sleep(
+                        self.ack_wait
+                        * (1 + random.random())
+                    )
+
+            return False
+
+        finally:
+            self.flags = original_flags
