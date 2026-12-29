@@ -83,6 +83,7 @@ run_profile sf7_bw125      7  125  5
 run_profile sf9_bw125      9  125  5
 run_profile sf12_bw125    12  125  5
 run_profile sf7_bw250      7  250  5
+run_profile sf7_bw500 7 500 5
 run_profile sf7_cr8        7  125  8
 run_profile long_preamble  7  125  5   16
 run_profile no_crc         7  125  5    8 False

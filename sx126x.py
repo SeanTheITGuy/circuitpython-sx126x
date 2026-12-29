@@ -273,6 +273,87 @@ class SX126x:
         500: 0x06,
     }
 
+    RETENTION_LIST_ADDRESS = 0x029F
+    MAX_RETENTION_REGISTERS = 4
+
+    def get_retention_registers(self):
+        """Return the register addresses configured for retention."""
+        data = self.read_register(self.RETENTION_LIST_ADDRESS, 9)
+        count = data[0]
+
+        if count > self.MAX_RETENTION_REGISTERS:
+            raise RuntimeError("Invalid register retention count")
+
+        return tuple(
+            (data[1 + i * 2] << 8) | data[2 + i * 2]
+            for i in range(count)
+        )
+
+    def add_retention_registers(self, *addresses):
+        """Append unique registers to the hardware retention list."""
+        data = bytearray(
+            self.read_register(self.RETENTION_LIST_ADDRESS, 9)
+        )
+
+        initial_count = data[0]
+
+        if initial_count > self.MAX_RETENTION_REGISTERS:
+            raise RuntimeError("Invalid register retention count")
+
+        existing = [
+            (data[1 + i * 2] << 8) | data[2 + i * 2]
+            for i in range(initial_count)
+        ]
+
+        for address in addresses:
+            if not 0 <= address <= 0xFFFF:
+                raise ValueError("Invalid register address")
+
+            if address in existing:
+                continue
+
+            if data[0] >= self.MAX_RETENTION_REGISTERS:
+                raise RuntimeError("Register retention list full")
+
+            offset = 1 + data[0] * 2
+
+            data[offset] = (address >> 8) & 0xFF
+            data[offset + 1] = address & 0xFF
+            data[0] += 1
+
+            existing.append(address)
+
+        if data[0] != initial_count:
+            self.write_register(
+                self.RETENTION_LIST_ADDRESS,
+                data,
+            )
+
+        return tuple(existing)
+
+    def init_retention_list(self):
+        """Retain registers used by Semtech silicon workarounds."""
+        return self.add_retention_registers(
+            0x08AC,  # RX gain
+            0x0889,  # TX modulation
+            0x0736,  # IQ polarity
+        )
+
+    def update_register(self, address, mask, value):
+        """Update selected bits of an 8-bit register."""
+        if not 0 <= mask <= 0xFF:
+            raise ValueError("Invalid register mask")
+
+        if not 0 <= value <= 0xFF:
+            raise ValueError("Invalid register value")
+
+        current = self.read_register(address, 1)[0]
+        updated = (current & ~mask) | (value & mask)
+
+        self.write_register(address, bytes([updated]))
+
+        return updated
+
     def set_modulation_params(
         self,
         spreading_factor=7,
@@ -306,6 +387,13 @@ class SX126x:
         self.coding_rate = coding_rate
         self.ldro = bool(ldro)
 
+        # Semtech SX1261/2 errata: 500 kHz modulation quality.
+        self.update_register(
+            0x0889,
+            0x04,
+            0x00 if bandwidth == 500 else 0x04,
+        )
+
     @property
     def symbol_duration_ms(self):
         return (2 ** self.spreading_factor) / self.bandwidth
@@ -337,6 +425,9 @@ class SX126x:
 
         self.reset()
         self.standby()
+
+        # Preserve registers used by Semtech silicon workarounds.
+        self.init_retention_list()
 
         self.set_tcxo(tcxo_voltage, delay_ms=10)
         self.clear_device_errors()
