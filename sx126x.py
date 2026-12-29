@@ -42,6 +42,9 @@ class SX126x:
         self.coding_rate = 5
         self.ldro = False
         self._listening = False
+        self._sleeping = False
+        self._tcxo_enabled = False
+        self.wakeup_xosc_error_count = 0
         self.last_rssi = 0.0
         self.last_snr = 0.0
         self.crc_error_count = 0
@@ -80,6 +83,8 @@ class SX126x:
 
     def reset(self):
         self._listening = False
+        self._sleeping = False
+        self._tcxo_enabled = False
         self.cs.value = True
         self.reset_pin.value = False
         time.sleep(0.010)
@@ -88,6 +93,11 @@ class SX126x:
         self.wait_busy()
 
     def transfer(self, data):
+        entering_sleep = data[0] == 0x84
+
+        if self._sleeping:
+            self.wakeup()
+
         self.wait_busy()
 
         deadline = time.monotonic() + self.timeout
@@ -116,7 +126,15 @@ class SX126x:
         finally:
             self.spi.unlock()
 
-        self.wait_busy()
+        if entering_sleep:
+            self._sleeping = True
+            self._listening = False
+
+            # Allow configuration retention and shutdown.
+            time.sleep(0.002)
+        else:
+            self.wait_busy()
+
         return response
 
     def write_command(self, opcode, data=b""):
@@ -201,6 +219,8 @@ class SX126x:
             (ticks >> 8) & 0xFF,
             ticks & 0xFF,
         ]))
+        self._tcxo_enabled = True
+
 
     def set_rf_switch(self, enabled=True):
         """Enable DIO2 automatic RF switch control."""
@@ -597,6 +617,84 @@ class SX126x:
             self.clear_irq(irq & self.IRQ_ALL)
 
         return None
+
+
+    @property
+    def sleeping(self):
+        """Whether the radio is in warm sleep."""
+        return self._sleeping
+
+    def sleep(self):
+        """Enter sleep with LoRa configuration retained."""
+        if self._sleeping:
+            return
+
+        self.standby()
+        self.clear_irq()
+
+        self.write_command(0x84, bytes([0x04]))
+
+    def wakeup(self):
+        """Wake the radio using the falling edge of NSS."""
+        if not self._sleeping:
+            return
+
+        deadline = time.monotonic() + self.timeout
+
+        while not self.spi.try_lock():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SPI lock timeout during wakeup")
+
+            time.sleep(0.001)
+
+        try:
+            self.spi.configure(
+                baudrate=self.baudrate,
+                polarity=0,
+                phase=0,
+            )
+
+            # NSS must fall before waiting for BUSY.
+            self.cs.value = False
+
+            try:
+                time.sleep(0.001)
+                self.wait_busy()
+
+                # Complete a GetStatus transaction.
+                response = bytearray(2)
+                self.spi.write_readinto(
+                    bytes([0xC0, 0x00]),
+                    response,
+                )
+            finally:
+                self.cs.value = True
+
+        finally:
+            self.spi.unlock()
+
+        self.wait_busy()
+
+        self._sleeping = False
+        self._listening = False
+
+        # TCXO-equipped radios may report XOSC_START_ERR
+        # immediately after warm sleep. Observed on both
+        # Heltec Wireless Paper test units.
+        #
+        # Do not suppress unrelated hardware errors.
+        errors = self.get_device_errors()
+
+        if errors == 0x0020 and self._tcxo_enabled:
+            self.wakeup_xosc_error_count += 1
+            self.clear_device_errors()
+            errors = self.get_device_errors()
+
+        if errors:
+            raise RuntimeError(
+                "Radio wakeup errors: 0x%04X" % errors
+            )
+
 
 
 class SX1262:
@@ -1098,3 +1196,16 @@ class SX1262:
 
         finally:
             self.flags = original_flags
+
+
+    @property
+    def sleeping(self):
+        return self._radio.sleeping
+
+    def sleep(self):
+        """Enter low-power sleep with configuration retained."""
+        self._radio.sleep()
+
+    def wakeup(self):
+        """Return from sleep to standby."""
+        self._radio.wakeup()
