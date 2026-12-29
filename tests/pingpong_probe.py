@@ -7,10 +7,21 @@ import struct
 PING = 0x01
 PONG = 0x02
 
-COUNT = 20
-INTERVAL = 0.5
-REPLY_TIMEOUT = 2.0
+# Defaults, optionally overridden by the host test runner.
+COUNT = globals().get("TEST_COUNT", 20)
+INTERVAL = globals().get("TEST_INTERVAL", 0.5)
+REPLY_TIMEOUT = globals().get("TEST_REPLY_TIMEOUT", 2.0)
 TURNAROUND = 0.1
+
+SF = globals().get("TEST_SF", 7)
+BW = globals().get("TEST_BW", 125)
+CR = globals().get("TEST_CR", 5)
+PREAMBLE = globals().get("TEST_PREAMBLE", 8)
+CRC = globals().get("TEST_CRC", True)
+SYNC_WORD = globals().get("TEST_SYNC_WORD", 0x1424)
+
+TX_TIMEOUT = globals().get("TEST_TX_TIMEOUT", 3.0)
+RX_TIMEOUT = globals().get("TEST_RX_TIMEOUT", 3.0)
 
 uid = microcontroller.cpu.uid.hex()
 
@@ -47,14 +58,14 @@ def initiator():
     remote_rssis = []
     remote_snrs = []
 
-    time.sleep(3)
+    time.sleep(globals().get("TEST_START_DELAY", 3.0))
 
     for seq in range(1, COUNT + 1):
         payload = struct.pack(">BH", PING, seq)
 
         started = time.monotonic()
 
-        radio.send(payload)
+        radio.send(payload, timeout=TX_TIMEOUT)
         sent += 1
 
         packet = radio.receive(timeout=REPLY_TIMEOUT)
@@ -146,7 +157,7 @@ def responder():
     print("Waiting for PING packets...")
 
     while time.monotonic() < deadline:
-        packet = radio.receive(timeout=3)
+        packet = radio.receive(timeout=RX_TIMEOUT)
 
         if packet is None:
             continue
@@ -175,7 +186,7 @@ def responder():
         # Give the initiator time to enter RX mode.
         time.sleep(TURNAROUND)
 
-        radio.send(reply)
+        radio.send(reply, timeout=TX_TIMEOUT)
         replied += 1
 
         print(
@@ -211,9 +222,24 @@ try:
     radio.configure_lora(
         frequency=915,
         power=0,
+        spreading_factor=SF,
+        bandwidth=BW,
+        coding_rate=CR,
+        preamble_length=PREAMBLE,
+        crc=CRC,
+        sync_word=SYNC_WORD,
     )
 
     print("Radio configured")
+    print("SF:", radio.spreading_factor)
+    print("BW: %g kHz" % radio.bandwidth)
+    print("CR: 4/%d" % radio.coding_rate)
+    print("LDRO:", radio.ldro)
+    print("Preamble:", radio.preamble_length)
+    print("CRC:", radio.crc)
+    print("Sync word: 0x%04X" % SYNC_WORD)
+    print("Symbol duration: %.3f ms" %
+          radio.symbol_duration_ms)
     print("Errors: 0x%04X" % radio.get_device_errors())
 
     if role == "INITIATOR":

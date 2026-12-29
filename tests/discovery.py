@@ -21,7 +21,20 @@ probe = (ROOT / "tests" / os.getenv("PROBE", "radio_probe.py")).read_text()
 if "class SX126x:" not in driver:
     raise RuntimeError("sx126x.py does not contain the driver")
 
-source = (driver + "\n\n" + probe + "\n").encode()
+import ast
+
+test_config = ""
+
+for key, value in sorted(os.environ.items()):
+    if key.startswith("TEST_"):
+        parsed = ast.literal_eval(value)
+        test_config += f"{key} = {parsed!r}\n"
+
+source = (
+    driver + "\n\n" +
+    test_config + "\n" +
+    probe + "\n"
+).encode()
 
 
 def read_until(ser, marker, timeout=10):
@@ -90,11 +103,11 @@ def execute(port):
             stdout = read_until(ser, b"\x04", timeout=180)
             stderr = read_until(ser, b"\x04", timeout=5)
 
-            print(stdout[:-1].decode(errors="replace"))
+            print(stdout[:-1].decode(errors="replace").replace("\r\n", "\n"))
 
             if stderr[:-1]:
                 print("ERROR:")
-                print(stderr[:-1].decode(errors="replace"))
+                print(stderr[:-1].decode(errors="replace").replace("\r\n", "\n"))
 
             read_until(ser, b">", timeout=5)
 
