@@ -46,14 +46,34 @@ def execute(port):
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         time.sleep(0.3)
 
-        # Interrupt running code.
-        ser.write(b"\r\x03\x03")
-        time.sleep(0.3)
-        ser.reset_input_buffer()
+        # Interrupt running code and allow cleanup.
+        ser.write(b"\r\x03")
+        ser.flush()
+        time.sleep(1.0)
 
-        # Enter raw REPL.
+        ser.write(b"\x03")
+        ser.flush()
+        time.sleep(0.5)
+
+        # Establish friendly REPL first.
+        ser.reset_input_buffer()
+        ser.write(b"\x02\r")
+        read_until(ser, b">>> ", timeout=10)
+
+        # Explicitly verify raw REPL entry.
+        ser.reset_input_buffer()
         ser.write(b"\x01")
+        ser.flush()
+
+        read_until(
+            ser,
+            b"raw REPL; CTRL-B to exit",
+            timeout=10,
+        )
+
         read_until(ser, b">", timeout=5)
+
+        print("Raw REPL established", flush=True)
 
         try:
             # Send small, paced chunks to avoid UART overflow.

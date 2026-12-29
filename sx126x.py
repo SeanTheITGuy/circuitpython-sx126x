@@ -34,6 +34,13 @@ class SX126x:
         self.baudrate = baudrate
         self.timeout = timeout
 
+        self.preamble_length = 8
+        self.crc = True
+        self.spreading_factor = 7
+        self.bandwidth = 125
+        self.coding_rate = 5
+        self.ldro = False
+
         self.cs = digitalio.DigitalInOut(cs)
         self.cs.switch_to_output(value=True)
 
@@ -214,13 +221,81 @@ class SX126x:
     IRQ_TIMEOUT = 0x0200
     IRQ_ALL = 0x03FF
 
+    LORA_BANDWIDTHS = {
+        7.8: 0x00,
+        10.4: 0x08,
+        15.6: 0x01,
+        20.8: 0x09,
+        31.25: 0x02,
+        41.7: 0x0A,
+        62.5: 0x03,
+        125: 0x04,
+        250: 0x05,
+        500: 0x06,
+    }
+
+    def set_modulation_params(
+        self,
+        spreading_factor=7,
+        bandwidth=125,
+        coding_rate=5,
+        ldro=None,
+    ):
+        if spreading_factor not in range(5, 13):
+            raise ValueError("Spreading factor must be 5-12")
+
+        if bandwidth not in self.LORA_BANDWIDTHS:
+            raise ValueError("Unsupported LoRa bandwidth")
+
+        if coding_rate not in range(5, 9):
+            raise ValueError("Coding rate must be 5-8")
+
+        symbol_ms = (2 ** spreading_factor) / bandwidth
+
+        if ldro is None:
+            ldro = symbol_ms >= 16.0
+
+        self.write_command(0x8B, bytes([
+            spreading_factor,
+            self.LORA_BANDWIDTHS[bandwidth],
+            coding_rate - 4,
+            int(bool(ldro)),
+        ]))
+
+        self.spreading_factor = spreading_factor
+        self.bandwidth = bandwidth
+        self.coding_rate = coding_rate
+        self.ldro = bool(ldro)
+
+    @property
+    def symbol_duration_ms(self):
+        return (2 ** self.spreading_factor) / self.bandwidth
+
     def configure_lora(
         self,
         frequency=915,
         power=0,
         tcxo_voltage=1.6,
         dio2_rf_switch=True,
+        spreading_factor=7,
+        bandwidth=125,
+        coding_rate=5,
+        preamble_length=8,
+        crc=True,
+        sync_word=0x1424,
+        ldro=None,
     ):
+        minimum_preamble = 10 if spreading_factor <= 6 else 8
+
+        if not minimum_preamble <= preamble_length <= 65535:
+            raise ValueError("Invalid preamble length")
+
+        if not 0 <= sync_word <= 0xFFFF:
+            raise ValueError("Invalid sync word")
+
+        self.preamble_length = preamble_length
+        self.crc = bool(crc)
+
         self.reset()
         self.standby()
 
@@ -247,13 +322,16 @@ class SX126x:
             0x8E, bytes([power & 0xFF, 0x04])
         )
 
-        # SF7, BW125, CR4/5, LDRO disabled.
-        self.write_command(
-            0x8B, b"\x07\x04\x01\x00"
+        self.set_modulation_params(
+            spreading_factor=spreading_factor,
+            bandwidth=bandwidth,
+            coding_rate=coding_rate,
+            ldro=ldro,
         )
 
-        # Private LoRa sync word.
-        self.write_register(0x0740, b"\x14\x24")
+        self.write_register(
+            0x0740, sync_word.to_bytes(2, "big")
+        )
 
         # TX and RX buffer base addresses.
         self.write_command(0x8F, b"\x00\x00")
@@ -281,13 +359,14 @@ class SX126x:
         if not 0 <= payload_length <= 255:
             raise ValueError("Invalid payload length")
 
-        # 8-symbol preamble, explicit header,
-        # CRC enabled, standard IQ.
+        # Configurable preamble and CRC,
+        # explicit header, standard IQ.
         self.write_command(0x8C, bytes([
-            0x00, 0x08,
+            (self.preamble_length >> 8) & 0xFF,
+            self.preamble_length & 0xFF,
             0x00,
             payload_length,
-            0x01,
+            int(self.crc),
             0x00,
         ]))
 
