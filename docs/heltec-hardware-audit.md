@@ -80,3 +80,61 @@ documentation.
 - RF ramp time selection
 - Actual RF output power and spectral measurements
 - Temperature and supply-voltage tolerance testing
+
+## v0.10 Hardware Configuration Results
+
+Validated on two Heltec Wireless Paper boards running
+CircuitPython 11.0.1.
+
+### Oscillator configuration
+
+- Default TCXO voltage: 1.8 V.
+- Default TCXO startup delay: 5 ms.
+- Configurable voltage and startup delay.
+- Invalid settings rejected before hardware reconfiguration.
+- Automatic warm sleep recovery verified.
+
+### Power amplifier configuration
+
+- Standard SX1262 PA configuration: 04 07 00 01.
+- Automatic OCP configuration: 140 mA.
+- PA clamp workaround retained across warm sleep.
+- Supported nominal TX power range: -9 through +22 dBm.
+- All 32 integer power settings verified on both boards.
+- Default TX power remains 0 dBm.
+
+### PA ramp timing
+
+- All eight hardware ramp settings supported.
+- Default ramp time remains 200 us.
+- Heltec's 3400 us setting is supported.
+- All eight settings verified through bidirectional packet tests.
+- Runtime power and ramp changes preserve continuous RX state.
+
+### Relative RF performance
+
+Changing from the optimized +14 dBm PA configuration to
+the standard SX1262 configuration improved measured RSSI
+by approximately 4.8 dB at the same nominal TX power.
+
+### Regression
+
+- Blocking and continuous RX communication passed.
+- All nine modulation profiles passed, including SF9 retest.
+- RadioHead framing and address filtering passed.
+- Reliable datagrams, retries and duplicate suppression passed.
+- Reliable datagrams following warm sleep passed.
+- IQ polarity positive and negative tests passed.
+
+The initial SF9 regression completed all five RF round trips
+but encountered a host-side raw REPL acknowledgement timeout.
+The profile was subsequently retested.
+
+### Remaining validation limitations
+
+- Absolute RF output power has not been calibrated.
+- Maximum-power RF transmissions have not been tested.
+- Spectral compliance and PA ramp waveforms are unmeasured.
+- Crystal-only operation remains unverified.
+- Other SX126x boards require independent validation.
+- Actual SX127x interoperability remains unverified.

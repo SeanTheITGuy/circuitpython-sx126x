@@ -438,8 +438,8 @@ class SX126x:
     @classmethod
     def _tx_parameters(cls, power, ramp_time_us):
         """Validate and encode SetTxParams arguments."""
-        if not -9 <= power <= 14 or int(power) != power:
-            raise ValueError("tx_power must be an integer from -9 to 14")
+        if not -9 <= power <= 22 or int(power) != power:
+            raise ValueError("tx_power must be an integer from -9 to 22")
 
         if ramp_time_us not in cls.RAMP_TIMES:
             raise ValueError("Unsupported PA ramp time")
@@ -512,9 +512,11 @@ class SX126x:
 
         self.set_rf_switch(dio2_rf_switch)
 
-        # SX1262 PA configuration for +14 dBm range.
+        # Standard SX1262 PA configuration.
+        # Matches the default Heltec board configuration.
+        # SetTxParams controls the requested output power.
         self.write_command(
-            0x95, b"\x02\x02\x00\x01"
+            0x95, b"\x04\x07\x00\x01"
         )
 
         # Requested output power and PA ramp time.
@@ -906,8 +908,7 @@ class SX1262:
         tcxo_delay_ms=5,
         ramp_time_us=200,
     ):
-        if not -9 <= int(tx_power) <= 14:
-            raise ValueError("tx_power must be between -9 and 14")
+        SX126x._tx_parameters(tx_power, ramp_time_us)
 
         self._radio = SX126x(
             spi=spi,
