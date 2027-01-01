@@ -7,6 +7,7 @@ import displayio
 import terminalio
 import struct
 import time
+import digitalio
 
 from sx126x import SX126x
 
@@ -17,12 +18,13 @@ from sx126x import SX126x
 
 FREQUENCY = 915
 TX_POWER = 0
-TCXO_VOLTAGE = 1.6
+TCXO_VOLTAGE = 1.8
+POWER_LEVELS = (0, 5, 10)
 
 PING_INTERVAL = 3.0
 REPLY_TIMEOUT = 2.0
 TURNAROUND = 0.1
-DISPLAY_INTERVAL = 30.0
+DISPLAY_INTERVAL = 10.0
 LINK_TIMEOUT = 15.0
 
 PING = 0x01
@@ -109,6 +111,8 @@ class Dashboard:
         self.stats = stats
         self.display = board.DISPLAY
         self.last_refresh = -DISPLAY_INTERVAL
+        self.last_link = None
+        self.last_power = None
 
         self.root = displayio.Group()
 
@@ -284,7 +288,9 @@ class Dashboard:
         now = time.monotonic()
 
         if not force:
-            if now - self.last_refresh < DISPLAY_INTERVAL:
+            if (now - self.last_refresh < DISPLAY_INTERVAL
+                    and self.last_link == self.stats.link
+                    and self.last_power == TX_POWER):
                 return False
 
         if self.display.busy:
@@ -297,6 +303,8 @@ class Dashboard:
         self.display.refresh()
 
         self.last_refresh = time.monotonic()
+        self.last_link = self.stats.link
+        self.last_power = TX_POWER
         return True
 
 
@@ -330,6 +338,43 @@ radio.configure_lora(
 
 stats = Statistics()
 dashboard = Dashboard(stats)
+button = digitalio.DigitalInOut(board.BUTTON0)
+button.switch_to_input(pull=digitalio.Pull.UP)
+pressed_at = None
+last_button = True
+changed_at = time.monotonic()
+stable_button = True
+
+
+def service_button():
+    global pressed_at, last_button, changed_at, stable_button, TX_POWER
+    now = time.monotonic()
+    value = button.value
+    if value != last_button:
+        last_button = value
+        changed_at = now
+    if value == stable_button or now - changed_at < 0.04:
+        return
+    stable_button = value
+    if not value:
+        pressed_at = now
+        return
+    if pressed_at is None:
+        return
+    duration = now - pressed_at
+    pressed_at = None
+    if duration >= 1.0:
+        stats.__init__()
+        dashboard.last_refresh = -DISPLAY_INTERVAL
+        print("Session statistics reset")
+    else:
+        power = POWER_LEVELS[(POWER_LEVELS.index(TX_POWER) + 1) % len(POWER_LEVELS)]
+        radio.idle()
+        radio.set_tx_params(power, 200)
+        TX_POWER = power
+        radio.listen()
+        print("TX power:", TX_POWER, "dBm")
+
 
 
 # --------------------------------------------------
@@ -338,79 +383,45 @@ dashboard = Dashboard(stats)
 
 def initiator():
     seq = 0
-
+    next_ping = time.monotonic()
     while True:
-        cycle_started = time.monotonic()
-
+        service_button()
+        now = time.monotonic()
+        if now < next_ping:
+            dashboard.update()
+            time.sleep(0.02)
+            continue
         seq = (seq + 1) & 0xFFFF
-
-        payload = struct.pack(">BH", PING, seq)
-
+        next_ping = now + PING_INTERVAL
         stats.sent += 1
-
+        valid = False
         try:
             started = time.monotonic()
-
-            radio.send(payload)
-
-            packet = radio.receive(
-                timeout=REPLY_TIMEOUT
-            )
-
-            elapsed = (
-                time.monotonic() - started
-            ) * 1000
-
-            valid = False
-
-            if packet is not None:
-                data, rssi, snr = packet
-
-                if len(data) == 7:
-                    kind, reply_seq, rr, rs = (
-                        struct.unpack(">BHhh", data)
-                    )
-
-                    if kind == PONG and reply_seq == seq:
-                        valid = True
-
-                        stats.record_rx(rssi, snr)
-                        stats.remote_rssi = rr / 2
-                        stats.remote_snr = rs / 4
-                        stats.record_rtt(elapsed)
-                        stats.last_seq = seq
-
-                        print(
-                            "SEQ %05d RTT %.1f ms "
-                            "RSSI %.1f SNR %.2f "
-                            "PEER %.1f LOSS %.1f%%"
-                            % (
-                                seq,
-                                elapsed,
-                                rssi,
-                                snr,
-                                stats.remote_rssi,
-                                stats.loss,
-                            )
-                        )
-
-            if not valid:
-                stats.lost += 1
-                print("SEQ %05d NO REPLY" % seq)
-
-        except RuntimeError as exc:
+            radio.send(struct.pack(">BH", PING, seq), keep_listening=True)
+            deadline = time.monotonic() + REPLY_TIMEOUT
+            while time.monotonic() < deadline:
+                packet = radio.poll_receive()
+                if packet is not None:
+                    data, rssi, snr = packet
+                    if len(data) == 7:
+                        kind, reply_seq, rr, rs = struct.unpack(">BHhh", data)
+                        if kind == PONG and reply_seq == seq:
+                            stats.record_rx(rssi, snr)
+                            stats.remote_rssi = rr / 2
+                            stats.remote_snr = rs / 4
+                            stats.record_rtt((time.monotonic() - started) * 1000)
+                            stats.last_seq = seq
+                            valid = True
+                            print("SEQ %05d RTT %.1f ms RSSI %.1f SNR %.2f PEER %.1f LOSS %.1f%%" % (seq, stats.rtt, rssi, snr, stats.remote_rssi, stats.loss))
+                            break
+                time.sleep(0.005)
+        except (RuntimeError, TimeoutError) as exc:
             stats.errors += 1
-            stats.lost += 1
             print("Radio error:", exc)
-
+        if not valid:
+            stats.lost += 1
+            print("SEQ %05d NO REPLY" % seq)
         dashboard.update()
-
-        remaining = PING_INTERVAL - (
-            time.monotonic() - cycle_started
-        )
-
-        if remaining > 0:
-            time.sleep(remaining)
 
 
 # --------------------------------------------------
@@ -418,9 +429,12 @@ def initiator():
 # --------------------------------------------------
 
 def responder():
+    radio.listen()
     while True:
+        service_button()
         try:
-            packet = radio.receive(timeout=1.0)
+            radio.listen()
+            packet = radio.poll_receive()
 
             if packet is not None:
                 data, rssi, snr = packet
@@ -444,7 +458,7 @@ def responder():
 
                         time.sleep(TURNAROUND)
 
-                        radio.send(reply)
+                        radio.send(reply, keep_listening=True)
                         stats.sent += 1
 
                         print(
@@ -453,11 +467,12 @@ def responder():
                             % (seq, rssi, snr)
                         )
 
-        except RuntimeError as exc:
+        except (RuntimeError, TimeoutError) as exc:
             stats.errors += 1
             print("Radio error:", exc)
 
         dashboard.update()
+        time.sleep(0.005)
 
 
 # --------------------------------------------------
@@ -476,5 +491,6 @@ finally:
     try:
         radio.standby()
     finally:
+        button.deinit()
         radio.deinit()
         spi.deinit()
