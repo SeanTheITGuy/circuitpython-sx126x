@@ -2,9 +2,9 @@
 
 Native CircuitPython driver for Semtech SX126x LoRa radios, with an SX1262-focused high-level API inspired by Adafruit's RFM9x library.
 
-Developed and tested on two Heltec Wireless Paper boards running CircuitPython 11.0.1. Supports raw LoRa packets, continuous reception, RadioHead-style addressing, reliable datagrams, warm sleep and configurable radio parameters. No MicroPython compatibility layer or external Python libraries are required by the driver.
+Developed and extensively tested on two Heltec Wireless Paper boards running CircuitPython 11.0.1, with additional cross-board communication verified on a Heltec Vision Master E290 running the same firmware. Supports raw LoRa packets, continuous reception, RadioHead-style addressing, reliable datagrams, warm sleep and configurable radio parameters. No MicroPython compatibility layer or external Python libraries are required by the driver.
 
-> **Development status:** Hardware-tested development library. SX1262 operation on the Heltec Wireless Paper is verified; other boards and interoperability with SX127x radios have not yet been verified. This is not a LoRaWAN stack or an official Adafruit library.
+> **Development status:** Hardware-tested development library. SX1262 operation on the Heltec Wireless Paper is verified, and basic bidirectional communication with the Heltec Vision Master E290 has been demonstrated without driver changes. Other boards and interoperability with SX127x radios remain unverified. This is not a LoRaWAN stack or an official Adafruit library.
 
 ## Contents
 
@@ -33,13 +33,19 @@ Developed and tested on two Heltec Wireless Paper boards running CircuitPython 1
 - Warm sleep with automatic wakeup and register retention.
 - Configurable TCXO voltage/startup delay, DIO2 RF switch control, PA ramp and nominal TX power.
 - SX1262 silicon workarounds for TX modulation, IQ polarity, PA clamp and timed RX cleanup.
-- Standalone e-paper link tester for Heltec Wireless Paper.
+- Standalone e-paper link tester for Heltec Wireless Paper and Vision Master E290 (radio operation verified on both).
 
 ## Installation
 
 Install [CircuitPython](https://circuitpython.org/downloads) for your board. CircuitPython 11.0.1 is the tested version; older versions are not currently qualified.
 
-Clone or download this repository. Copy `sx126x.py` into the board's `lib` directory so it can be imported as `sx126x`:
+Clone or [download this repository](https://github.com/SeanTheITGuy/circuitpython-sx126x).
+
+```sh
+git clone https://github.com/SeanTheITGuy/circuitpython-sx126x.git
+```
+
+Copy `sx126x.py` into the board's `lib` directory so it can be imported as `sx126x`:
 
 ```text
 CIRCUITPY/
@@ -59,6 +65,7 @@ This repository is not assumed to be distributed through the CircuitPython Commu
 | Hardware | Status |
 | --- | --- |
 | Heltec Wireless Paper (ESP32-S3 / SX1262) | Tested on two boards |
+| Heltec Vision Master E290 (ESP32-S3 / SX1262) | Basic bidirectional communication verified with Wireless Paper; full regression not run |
 | Other SX1262 modules | Not yet verified |
 | SX1261 / SX1268 | Not qualified; PA configuration is SX1262-specific |
 | SX127x / RFM9x | Different hardware; not driven by this library |
@@ -79,9 +86,13 @@ The radio requires SPI, chip select, reset, BUSY and DIO1. Use the module's docu
 
 The tested configuration uses DIO3-controlled TCXO at 1.8 V with 5 ms startup delay and DIO2-controlled RF switching. These are board-specific settings, not universal SX126x defaults. Modules with external TXEN/RXEN control may require additional integration.
 
+### Heltec Vision Master E290
+
+The E290 exposes the same seven `board.LORA_*` aliases used in the Wireless Paper examples. It also exposes `board.LORA_SPI`. The existing driver and field tester communicated successfully with a Wireless Paper using the same radio configuration, without driver modifications. The E290 exposes a native USB CIRCUITPY drive, allowing direct installation of `lib/sx126x.py` and `code.py`. The E290 oscillator configuration has not been independently audited; the full hardware regression was performed on Wireless Paper units only.
+
 ## Quick start
 
-The high-level `SX1262` class provides an RFM9x-style interface. Put the following initialization in `code.py` on both Wireless Paper boards:
+The high-level `SX1262` class provides an RFM9x-style interface. Put the following initialization in `code.py` on both compatible Heltec boards:
 
 ```python
 import board
@@ -366,7 +377,7 @@ Do not deinitialize a shared SPI bus while other peripherals still use it.
 
 ## Field tester
 
-`examples/link_tester/code.py` is a standalone link tester for the Heltec Wireless Paper. It uses the native driver and built-in e-paper display.
+`examples/link_tester/code.py` is a standalone link tester developed for the Heltec Wireless Paper, with radio operation also verified on the Vision Master E290. The dashboard layout was designed for the Wireless Paper display; E290-specific display layout is not yet qualified. It uses the native driver and built-in e-paper display.
 
 - One board initiates periodic PING packets; the other responds with PONG packets containing measured RSSI and SNR.
 - The portable board displays local and remote signal quality, round-trip latency, packet loss and link state.
@@ -374,7 +385,7 @@ Do not deinitialize a shared SPI bus while other peripherals still use it.
 - Hold the button for at least one second and release to reset session statistics.
 - Display updates are rate-limited to respect e-paper refresh constraints.
 
-Edit the `ROLES` mapping in the example to match your two board UIDs (`microcontroller.cpu.uid.hex()`). Set the portable unit to `INITIATOR` and the stationary unit to `RESPONDER`. Install the current driver and example on both boards. The repository includes `examples/link_tester/deploy.sh` for the original development setup; review its port and deployment assumptions before use.
+Edit the `ROLES` mapping in the example to match your board UIDs (`microcontroller.cpu.uid.hex()`). Set the portable unit to `INITIATOR` and the stationary unit to `RESPONDER`. Install the current driver and example on both boards. The repository includes `examples/link_tester/deploy.sh` for the original development setup; review its port and deployment assumptions before use.
 
 Statistics are held in RAM, not persisted across reboot. Battery voltage measurement is not implemented. The two boards should remain on matching modulation settings; transmit power can be adjusted independently.
 
@@ -418,15 +429,17 @@ PROBE=radio_probe.py python -u tests/discovery.py /dev/ttyUSB0
 
 Inspect both endpoints' explicit pass markers, not only launcher exit codes. The serial harness may not propagate every probe failure as a nonzero exit status.
 
-The v0.10 hardware regression demonstrated 20/20 blocking and 20/20 continuous round trips, all nine modulation profiles (including a successful SF9 retest), RadioHead framing, lost-ACK recovery, warm-sleep datagrams and matching/mismatched IQ polarity behaviour. All 32 nominal power settings and all eight ramp settings were checked on both boards; ramp settings were also exercised over the air at low power.
+The v0.10 hardware regression demonstrated 20/20 blocking and 20/20 continuous round trips, all nine modulation profiles (including a successful SF9 retest), RadioHead framing, lost-ACK recovery, warm-sleep datagrams and matching/mismatched IQ polarity behaviour. All 32 nominal power settings and all eight ramp settings were checked on both Wireless Paper boards; ramp settings were also exercised over the air at low power.
 
 Contributions are welcome. For bug reports, include board/module revision, CircuitPython version, driver revision, oscillator/RF switch configuration, relevant code and both endpoint logs where available. Keep hardware-specific assumptions explicit and avoid introducing MicroPython-only APIs. For changes to the radio protocol or register handling, include a reproducible hardware example or probe when practical.
+
+Additional field validation on the Vision Master E290 demonstrated successful PING/PONG communication with the original Wireless Paper initiator at 915 MHz, SF7, BW125 and CR4/5. This was an application-level interoperability check, not a full regression on the E290.
 
 ## Limitations
 
 - LoRa point-to-point only; no LoRaWAN MAC, join procedure, encryption or network server integration.
 - SX1262-specific PA setup; other SX126x variants need qualification.
-- Only the Heltec Wireless Paper has been physically validated so far.
+- Full hardware regression is limited to the Heltec Wireless Paper. Basic bidirectional communication is verified on the Vision Master E290; other boards remain unverified.
 - Crystal-only operation, external RF switch variants and actual SX127x interoperability are unverified.
 - Nominal TX power settings are not calibrated RF measurements; maximum-power operation, spectral compliance and ramp waveforms remain unmeasured.
 - Continuous RX is polled, not a queued interrupt-driven receive service. Applications should poll promptly; packets can be missed while busy.
@@ -442,4 +455,4 @@ Contributions are welcome. For bug reports, include board/module revision, Circu
 - [Adafruit CircuitPython RFM9x](https://github.com/adafruit/Adafruit_CircuitPython_RFM9x)
 - [micropySX126X](https://github.com/ehong-tl/micropySX126X) — early reference investigated during development.
 
-See the repository's `LICENSE` file for applicable licensing terms and preserve any required upstream copyright and attribution notices. Consult `docs/` for hardware audit details and reference revisions.
+This project is distributed under the GNU General Public License, version 3 (see [LICENSE.md](LICENSE.md)). See that file for applicable licensing terms and preserve any required upstream copyright and attribution notices. Consult `docs/` for hardware audit details and reference revisions.
