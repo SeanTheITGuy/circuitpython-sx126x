@@ -33,6 +33,7 @@ PONG = 0x02
 UID = microcontroller.cpu.uid.hex()
 
 ROLES = {
+    "ccba97059100": "RESPONDER",
     "64e833679ca4": "RESPONDER",
     "48ca433b8c18": "INITIATOR",
 }
